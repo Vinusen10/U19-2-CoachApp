@@ -1884,10 +1884,7 @@ function viewDashboard() {
         <div class="stat-label">Ø Trainingsbeteiligung</div>
         <div class="stat-bar"><div class="stat-bar-fill" style="width:${tq != null ? tq : 0}%"></div></div>
       </div>
-      ${(() => { const c = cashSummary(); return `<div class="stat-card stat-card--wide card-tap cash-stat" data-nav="cash">
-        <div class="cash-stat-row"><div><div class="stat-num">${fmtEuro(c.balance)}</div><div class="stat-label">💰 Mannschaftskasse</div></div>
-        ${c.openTotal ? `<div class="cash-stat-open"><b>${fmtEuro(c.openTotal)}</b><span>offen · ${c.openPlayers} Spieler</span></div>` : '<div class="cash-stat-open cash-ok">alles bezahlt ✓</div>'}</div>
-      </div>`; })()}
+
     </div>
 
     ${FEATURES.notes && focus ? `<div class="callout callout--blue">

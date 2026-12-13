@@ -1,5 +1,5 @@
 // Bei jedem Deploy diese Versionsnummer erhöhen, damit Clients den neuen Cache laden.
-const CACHE_VERSION = 'u19-trainer-v46';
+const CACHE_VERSION = 'u19-trainer-v47';
 const CORE_ASSETS = [
   './',
   './index.html',
