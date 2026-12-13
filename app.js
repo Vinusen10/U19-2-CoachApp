@@ -12,7 +12,7 @@ const DB_KEY = 'svmU19TrainerDB';
 // Zum Wiedereinblenden einfach auf true setzen.
 const FEATURES = { notes: false, exercises: false };
 
-const DB_VERSION = 9;
+const DB_VERSION = 10;
 
 const POSITIONS = ['TW','IV','LV','RV','DM','ZM','OM','LM','RM','LF','RF','ST'];
 const GROUP_OF = { TW:'TW', IV:'DEF', LV:'DEF', RV:'DEF', DM:'MID', ZM:'MID', OM:'MID', LM:'MID', RM:'MID', LF:'FWD', RF:'FWD', ST:'FWD' };
@@ -269,6 +269,7 @@ function freshDB() {
     generalNotes: [],
     matches: [],
     exercises: cloneSeedExercises(),
+    cash: { start: 0, dues: [], moves: [] },
     settings: { trainingWeekdays: [1, 4], lastBackupAt: null, exercisesSeeded: true }, // Standard: Montag + Donnerstag
   };
 }
@@ -307,6 +308,11 @@ function migrate(db) {
   db.trainings.forEach(t => { t.sessionPlan = t.sessionPlan || []; t.ratings = t.ratings || {}; });
   db.matches.forEach(m => { m.ratings = m.ratings || {}; });
   if (!('lastBackupAt' in db.settings)) db.settings.lastBackupAt = null;
+  // Mannschaftskasse (Beträge in Cent, damit keine Rundungsfehler entstehen)
+  db.cash = db.cash || {};
+  db.cash.start = db.cash.start || 0;
+  db.cash.dues = db.cash.dues || [];
+  db.cash.moves = db.cash.moves || [];
   // Beispielübungen einmalig nachrüsten, falls noch keine eigenen angelegt wurden
   // (nur beim allerersten Mal, damit absichtlich gelöschte Beispiele nicht zurückkehren).
   if (!db.settings.exercisesSeeded) {
@@ -598,6 +604,23 @@ function trainingsForPlayer(playerId) {
     .sort((a,b) => a.date < b.date ? -1 : a.date > b.date ? 1 : 0);
 }
 
+// Aktualität: Die letzten RECENT_N Trainings bzw. Spiele des Teams zählen RECENT_WEIGHT-fach,
+// ältere einfach. Gilt für Trainingspunkte, Beteiligung, Bewertungen und Startelf-Quote.
+const RECENT_N = 10;
+const RECENT_WEIGHT = 2;
+let recentCache = { rev: -1, day: '', trainings: new Set(), matches: new Set() };
+function recentSets() {
+  const day = todayISO();
+  if (recentCache.rev === dbRevision && recentCache.day === day) return recentCache;
+  const byDate = (a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : 0;
+  const tr = DB.trainings.filter(isTrainingComplete).sort(byDate).slice(-RECENT_N);
+  const ma = DB.matches.filter(isMatchCompleted).sort(byDate).slice(-RECENT_N);
+  recentCache = { rev: dbRevision, day, trainings: new Set(tr.map(t => t.id)), matches: new Set(ma.map(m => m.id)) };
+  return recentCache;
+}
+function trainingWeight(t) { return recentSets().trainings.has(t.id) ? RECENT_WEIGHT : 1; }
+function matchWeight(m) { return recentSets().matches.has(m.id) ? RECENT_WEIGHT : 1; }
+
 function playerStats(playerId) {
   const list = trainingsForPlayer(playerId);
   const total = list.length;
@@ -621,7 +644,16 @@ function playerStats(playerId) {
     else if (last5Quote < quote - 5) trend = '↘';
   }
 
-  return { total, anwesend, abgesagt, unentschuldigt, offen, quote, last5Quote, trend, list };
+  // Gewichtete Werte (letzte Trainings zählen doppelt) – für Rangfolge und Empfehlungen
+  let wPoints = 0, wTotal = 0;
+  list.forEach(t => {
+    const w = trainingWeight(t);
+    wTotal += w;
+    if (t.attendance[playerId] === 'anwesend') wPoints += w;
+  });
+  const wQuote = wTotal > 0 ? (wPoints / wTotal) * 100 : null;
+
+  return { total, anwesend, abgesagt, unentschuldigt, offen, quote, last5Quote, trend, list, wPoints, wQuote };
 }
 
 // Donut-Diagramm der Saison-Verteilung (Anwesend/Abgesagt/Unentschuldigt/Offen).
@@ -698,16 +730,16 @@ function isMatchCompleted(m) {
 
 function matchStats(playerId) {
   const completed = DB.matches.filter(isMatchCompleted);
-  let imKader = 0, startelf = 0, nichtImKader = 0;
+  let imKader = 0, startelf = 0, nichtImKader = 0, wKader = 0, wStart = 0;
   completed.forEach(m => {
     if ((m.kader || []).includes(playerId)) {
-      imKader++;
-      if (Object.values(m.startElf || {}).includes(playerId)) startelf++;
+      imKader++; wKader += matchWeight(m);
+      if (Object.values(m.startElf || {}).includes(playerId)) { startelf++; wStart += matchWeight(m); }
     } else if ((m.availability || {})[playerId] === 'nichtImKader') {
       nichtImKader++;
     }
   });
-  return { imKader, startelf, bank: imKader - startelf, nichtImKader };
+  return { imKader, startelf, bank: imKader - startelf, nichtImKader, wStartQuote: wKader ? wStart / wKader * 100 : null };
 }
 
 /* ------------------------------ Bewertungen ------------------------------ */
@@ -718,11 +750,11 @@ function playerRatings(playerId) {
   const out = [];
   DB.trainings.forEach(t => {
     const v = (t.ratings || {})[playerId];
-    if (v && (t.attendance || {})[playerId] === 'anwesend') out.push({ date: t.date, value: v, kind: 'T', id: t.id });
+    if (v && (t.attendance || {})[playerId] === 'anwesend') out.push({ date: t.date, value: v, kind: 'T', id: t.id, recent: recentSets().trainings.has(t.id) || !isTrainingComplete(t) });
   });
   DB.matches.forEach(m => {
     const v = (m.ratings || {})[playerId];
-    if (v) out.push({ date: m.date, value: v, kind: 'S', id: m.id });
+    if (v) out.push({ date: m.date, value: v, kind: 'S', id: m.id, recent: recentSets().matches.has(m.id) || !isMatchCompleted(m) });
   });
   return out.sort((a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : (a.kind === 'T' ? -1 : 1));
 }
@@ -741,12 +773,19 @@ function ratingForm(playerId, n) {
   const list = playerRatings(playerId).slice(-(n || 10));
   return { avg: ratingAvg(list), count: list.length, list };
 }
-// Wenige Bewertungen werden zur Mitte (3 Sterne) gezogen (wie 3 zusätzliche
-// 3-Sterne-Bewertungen), damit ein paar Top-Bewertungen nicht sofort ganz nach oben katapultieren.
+// Bewertungs-Wert 0–100 aus ALLEN Bewertungen: die aus den letzten 10 Trainings und
+// Spielen zählen doppelt, Spiele zusätzlich 1,5-fach. Wenige Bewertungen werden zur Mitte
+// (3 Sterne) gezogen (wie 3 zusätzliche 3-Sterne-Bewertungen), damit ein paar
+// Top-Bewertungen nicht sofort ganz nach oben katapultieren.
 function ratingScore100(playerId) {
-  const f = ratingForm(playerId, 10);
-  if (f.avg == null) return null;
-  const adj = (f.avg * f.count + 3 * 3) / (f.count + 3);
+  const list = playerRatings(playerId);
+  if (!list.length) return null;
+  let sum = 0, w = 0;
+  list.forEach(r => {
+    const wt = (r.recent ? RECENT_WEIGHT : 1) * (r.kind === 'S' ? 1.5 : 1);
+    sum += r.value * wt; w += wt;
+  });
+  const adj = (sum + 3 * 3) / (w + 3);
   return (adj - 1) / 4 * 100;
 }
 function isoDaysAgo(days) {
@@ -797,9 +836,9 @@ function ratingRowsHTML(kind, owner, players, subLabelFn) {
 // Anzahl besuchter Trainings im Verhältnis zum fleißigsten Spieler im Team (0–100).
 // Neue Spieler mit wenigen Einheiten bekommen hier wenig Punkte, auch wenn ihre Quote 100 % ist.
 function trainingCountScore(playerId) {
-  const max = Math.max(0, ...activePlayers().map(p => playerStats(p.id).anwesend));
+  const max = Math.max(0, ...activePlayers().map(p => playerStats(p.id).wPoints));
   if (max === 0) return 50;
-  return Math.min(100, playerStats(playerId).anwesend / max * 100);
+  return Math.min(100, playerStats(playerId).wPoints / max * 100);
 }
 
 // Leistungswert 0–100 (nur innerhalb einer Trainings-Stufe entscheidend):
@@ -810,18 +849,18 @@ function performanceScore(playerId) {
   const ratingPart = r != null ? r : 50;
   const s = playerStats(playerId);
   let quotePart = 50;
-  if (s.total > 0) quotePart = (s.total >= 5 && s.last5Quote != null) ? (s.quote + s.last5Quote) / 2 : s.quote;
+  if (s.wQuote != null) quotePart = s.wQuote;
   return ratingPart * 0.4 + quotePart * 0.2 + trainingCountScore(playerId) * 0.4;
 }
 // Rangfolge nach Stufen: Spieler, die höchstens TRAINING_TIER_RANGE Trainings hinter dem
 // Ersten ihrer Stufe liegen, gelten als gleich fleißig – dort entscheidet der Leistungswert.
 // Wer mehr Trainings Vorsprung hat, steht immer davor.
-const TRAINING_TIER_RANGE = 3;
+const TRAINING_TIER_RANGE = 5;
 let rankingCache = { rev: -1, day: '', list: [], byId: {} };
 function teamRanking() {
   const day = todayISO();
   if (rankingCache.rev === dbRevision && rankingCache.day === day) return rankingCache;
-  const rows = activePlayers().map(p => ({ id: p.id, name: p.name, trainings: playerStats(p.id).anwesend, perf: performanceScore(p.id) }))
+  const rows = activePlayers().map(p => ({ id: p.id, name: p.name, trainings: playerStats(p.id).wPoints, perf: performanceScore(p.id) }))
     .sort((a, b) => b.trainings - a.trainings || b.perf - a.perf);
   let tier = 0, leader = null;
   rows.forEach(r => {
@@ -1308,10 +1347,11 @@ function generateTeams(presentIds, numTeams, overrideMap) {
 // (Startelf-Quote aus Spieltagen, falls schon Spieltage erfasst sind).
 // Mit Bewertungen: Bewertung 50 %, Trainingsbeteiligung 35 %, Startelf-Quote 15 %.
 function playerStrengthScore(playerId) {
-  const trainingsQuote = playerStats(playerId).quote;
+  const st = playerStats(playerId);
+  const trainingsQuote = st.wQuote != null ? st.wQuote : st.quote;
   const ms = matchStats(playerId);
   const rating = ratingScore100(playerId);
-  const spielQuote = ms.imKader > 0 ? Math.round((ms.startelf / ms.imKader) * 100) : null;
+  const spielQuote = ms.wStartQuote;
   if (rating == null) {
     if (spielQuote == null) return trainingsQuote;
     return Math.round(trainingsQuote * 0.6 + spielQuote * 0.4);
@@ -1723,6 +1763,8 @@ function render() {
     case 'matchDetail': html = viewMatchDetail(state.params.id); break;
     case 'recommendedLineup': html = viewRecommendedLineup(); break;
     case 'comparePlayers': html = viewComparePlayers(); break;
+    case 'cash': html = viewCash(); break;
+    case 'cashForm': html = viewCashForm(state.params || {}); break;
     case 'backup': html = viewBackup(); break;
     case 'exercises': html = viewExercises(); break;
     case 'exerciseForm': html = viewExerciseForm(state.params.id); break;
@@ -1770,6 +1812,7 @@ function topLevel(route) {
   if (['teams'].includes(route)) return 'teams';
   if (['matchList','matchDetail','importFussball','recommendedLineup'].includes(route)) return 'matchList';
   if (['players','playerProfile','playerForm','comparePlayers'].includes(route)) return 'players';
+  if (['cash','cashForm'].includes(route)) return 'dashboard';
   if (['notes','noteForm','generalNoteForm'].includes(route)) return 'notes';
   return route;
 }
@@ -1841,6 +1884,10 @@ function viewDashboard() {
         <div class="stat-label">Ø Trainingsbeteiligung</div>
         <div class="stat-bar"><div class="stat-bar-fill" style="width:${tq != null ? tq : 0}%"></div></div>
       </div>
+      ${(() => { const c = cashSummary(); return `<div class="stat-card stat-card--wide card-tap cash-stat" data-nav="cash">
+        <div class="cash-stat-row"><div><div class="stat-num">${fmtEuro(c.balance)}</div><div class="stat-label">💰 Mannschaftskasse</div></div>
+        ${c.openTotal ? `<div class="cash-stat-open"><b>${fmtEuro(c.openTotal)}</b><span>offen · ${c.openPlayers} Spieler</span></div>` : '<div class="cash-stat-open cash-ok">alles bezahlt ✓</div>'}</div>
+      </div>`; })()}
     </div>
 
     ${FEATURES.notes && focus ? `<div class="callout callout--blue">
@@ -1916,6 +1963,7 @@ function renderDashboardSidebar() {
     { nav: 'teams', icon: '⚽', label: 'Teams erstellen' },
     { nav: 'matchList', icon: '🏟️', label: 'Spieltag' },
     { nav: 'players', icon: '👥', label: 'Spieler' },
+    { nav: 'cash', icon: '💰', label: 'Mannschaftskasse' },
     { nav: 'notes', icon: '📝', label: 'Notizen', feature: 'notes' },
     { nav: 'exercises', icon: '📚', label: 'Übungen', feature: 'exercises' },
     { nav: 'backup', icon: '💾', label: 'Backup' },
@@ -2435,6 +2483,16 @@ function viewPlayerProfile(id) {
       </div>
     </div>
     <button class="btn btn-block" data-action="openCompare" data-player="${p.id}">⚖️ Mit anderen Spielern vergleichen</button>
+    ${(() => {
+      const mine = DB.cash.dues.filter(d => d.playerId === p.id);
+      if (!mine.length) return '';
+      const open = mine.filter(d => !d.paidAt);
+      const sum = open.reduce((a, d) => a + d.amount, 0);
+      return `<div class="card card-tap" data-nav="cash">
+        <div class="card-title">💰 Mannschaftskasse ${open.length ? `<span class="cash-due-badge">${fmtEuro(sum)} offen</span>` : '<span class="cash-paid-badge">alles bezahlt</span>'}</div>
+        ${open.length ? `<div class="card-sub">${open.map(d => esc(d.reason) + ' ' + fmtEuro(d.amount)).join(' · ')}</div>` : `<div class="card-sub">${mine.length} Posten bezahlt, zusammen ${fmtEuro(mine.reduce((a, d) => a + d.amount, 0))}</div>`}
+      </div>`;
+    })()}
 
     <div class="grid2">
       <div class="stat-card"><div class="stat-num">${s.total}</div><div class="stat-label">Trainings</div></div>
@@ -2971,7 +3029,7 @@ function viewRecommendedLineup() {
   return `
   ${header('Empfohlene Aufstellung')}
   <main class="content">
-    <p class="muted small-note">Unabhängig von den Zusagen – zuerst nach der Anzahl besuchter Trainings: Wer mehr als ${TRAINING_TIER_RANGE} Trainings mehr hat, steht immer weiter vorne. Bei bis zu ${TRAINING_TIER_RANGE} Trainings Unterschied entscheiden deine Bewertungen und die Beteiligung. Aktualisiert sich automatisch nach jeder Bewertung.${lrd ? ` Letzte Bewertung: ${fmtDate(lrd)}.` : ' Noch keine Bewertungen – aktuell zählt nur die Trainingsbeteiligung.'}</p>
+    <p class="muted small-note">Unabhängig von den Zusagen – zuerst nach Trainingspunkten (jedes besuchte Training = 1 Punkt, in den letzten ${RECENT_N} Trainings = ${RECENT_WEIGHT} Punkte): Wer mehr als ${TRAINING_TIER_RANGE} Punkte Vorsprung hat, steht immer weiter vorne. Bei bis zu ${TRAINING_TIER_RANGE} Punkten Unterschied entscheiden deine Bewertungen und die Beteiligung – auch dort zählen die letzten ${RECENT_N} Trainings und Spiele doppelt. Aktualisiert sich automatisch nach jeder Bewertung.${lrd ? ` Letzte Bewertung: ${fmtDate(lrd)}.` : ' Noch keine Bewertungen – aktuell zählt nur die Trainingsbeteiligung.'}</p>
     <div class="select-row">
       <label>Formation</label>
       <select data-action="setRecFormation">${FORMATION_NAMES.map(f => `<option value="${f}" ${f===fKey?'selected':''}>${f}</option>`).join('')}</select>
@@ -3003,6 +3061,171 @@ function viewRecommendedLineup() {
       </div>
     </details>
     ${rec.formation.slots.some(sl => rec.fachfremd(sl.key)) ? '<p class="muted small-note">Gestrichelt = kein passender Spieler für diese Position, bester verfügbarer Spieler eingesetzt.</p>' : ''}
+  </main>
+  ${tabbar()}`;
+}
+
+/* ------------------------------ Mannschaftskasse ------------------------------ */
+// Forderungen (Beiträge, Strafen) je Spieler; bezahlte Forderungen fließen in den Kassenstand.
+// Dazu freie Einnahmen und Ausgaben. Alle Beträge in Cent.
+const CASH_REASONS = ['Monatsbeitrag', 'Strafe: zu spät', 'Strafe: gefehlt', 'Strafe: Gelbe Karte', 'Strafe: Rote Karte', 'Trikotwäsche', 'Mannschaftsfahrt'];
+
+function fmtEuro(cents) {
+  return ((cents || 0) / 100).toLocaleString('de-DE', { style: 'currency', currency: 'EUR' });
+}
+function parseEuro(v) {
+  const n = parseFloat(String(v || '').replace(/\s|€/g, '').replace(/\.(?=\d{3}(\D|$))/g, '').replace(',', '.'));
+  return isFinite(n) ? Math.round(n * 100) : NaN;
+}
+function cashSummary() {
+  const c = DB.cash;
+  const paid = c.dues.filter(d => d.paidAt).reduce((a, d) => a + d.amount, 0);
+  const inSum = c.moves.filter(m => m.type === 'in').reduce((a, m) => a + m.amount, 0);
+  const outSum = c.moves.filter(m => m.type === 'out').reduce((a, m) => a + m.amount, 0);
+  const open = c.dues.filter(d => !d.paidAt);
+  return {
+    balance: (c.start || 0) + paid + inSum - outSum,
+    openTotal: open.reduce((a, d) => a + d.amount, 0),
+    openPlayers: new Set(open.map(d => d.playerId)).size,
+    paid, inSum, outSum,
+  };
+}
+// Alle Kassenbewegungen (bezahlte Beiträge, Einnahmen, Ausgaben), neueste zuerst
+function cashLedger() {
+  const rows = [];
+  DB.cash.dues.filter(d => d.paidAt).forEach(d => {
+    const p = playerById(d.playerId);
+    rows.push({ kind: 'due', id: d.id, date: d.paidAt, at: d.paidTs || 0, amount: d.amount, sign: 1, title: `${p ? p.name : 'Spieler'} · ${d.reason}` });
+  });
+  DB.cash.moves.forEach(m => rows.push({ kind: 'move', id: m.id, date: m.date, at: m.ts || 0, amount: m.amount, sign: m.type === 'in' ? 1 : -1, title: m.purpose }));
+  // Neueste zuerst; am selben Tag die zuletzt gebuchte oben
+  return rows.sort((a, b) => a.date < b.date ? 1 : a.date > b.date ? -1 : b.at - a.at);
+}
+function openDuesByPlayer() {
+  const map = {};
+  DB.cash.dues.filter(d => !d.paidAt).forEach(d => { (map[d.playerId] = map[d.playerId] || []).push(d); });
+  return Object.entries(map).map(([pid, list]) => ({
+    pid, p: playerById(pid), list: list.sort((a, b) => a.date < b.date ? -1 : 1),
+    sum: list.reduce((a, d) => a + d.amount, 0),
+  })).sort((a, b) => b.sum - a.sum || (a.p ? a.p.name : '').localeCompare(b.p ? b.p.name : '', 'de'));
+}
+
+function viewCash() {
+  const c = cashSummary();
+  const open = openDuesByPlayer();
+  const ledger = cashLedger();
+  return `
+  ${header('Mannschaftskasse')}
+  <main class="content">
+    <div class="card cash-hero">
+      <div class="cash-hero-label">Kassenstand</div>
+      <div class="cash-hero-amount ${c.balance < 0 ? 'neg' : ''}">${fmtEuro(c.balance)}</div>
+      <div class="cash-hero-sub">${c.openTotal ? `Noch offen: <b>${fmtEuro(c.openTotal)}</b> von ${c.openPlayers} Spieler${c.openPlayers === 1 ? '' : 'n'}` : 'Keine offenen Beträge ✓'}</div>
+    </div>
+    <div class="cash-actions">
+      <button class="btn btn-primary" data-nav="cashForm" data-params='{"kind":"due"}'>+ Beitrag / Strafe</button>
+      <button class="btn" data-nav="cashForm" data-params='{"kind":"out"}'>− Ausgabe</button>
+      <button class="btn" data-nav="cashForm" data-params='{"kind":"in"}'>+ Einnahme</button>
+    </div>
+
+    <div class="section-head"><span>Wer muss noch zahlen (${open.length})</span>${open.length ? '<button class="link-btn" data-action="cashCopyOpen">📋 WhatsApp</button>' : ''}</div>
+    ${open.length ? `<div class="list cash-open-list">${open.map(o => o.list.length === 1 ? `
+      <div class="card cash-open cash-open--one ${flashClass('cashp:' + o.pid)}">
+        <button class="cash-one-main" data-nav="cashForm" data-params='{"kind":"due","id":"${o.list[0].id}"}'>
+          <span class="cash-open-name">${esc(o.p ? o.p.name : 'Gelöschter Spieler')}${o.p && !o.p.active ? ' <span class="muted">(inaktiv)</span>' : ''}</span>
+          <span class="cash-one-reason">${esc(o.list[0].reason)} · ${fmtDate(o.list[0].date).slice(0, 6)}</span>
+        </button>
+        <span class="cash-open-sum">${fmtEuro(o.sum)}</span>
+        <button class="btn btn-small cash-pay-btn" data-action="cashPay" data-id="${o.list[0].id}" aria-label="bezahlt">✓ bezahlt</button>
+      </div>` : `
+      <div class="card cash-open ${flashClass('cashp:' + o.pid)}">
+        <div class="cash-open-head">
+          <span class="cash-open-name">${esc(o.p ? o.p.name : 'Gelöschter Spieler')}${o.p && !o.p.active ? ' <span class="muted">(inaktiv)</span>' : ''}</span>
+          <span class="cash-open-sum">${fmtEuro(o.sum)}</span>
+        </div>
+        ${o.list.map(d => `<div class="cash-due-row">
+          <button class="cash-due-text" data-nav="cashForm" data-params='{"kind":"due","id":"${d.id}"}'>${esc(d.reason)} <span class="muted">· ${fmtDate(d.date)}</span></button>
+          <span class="cash-due-amt">${fmtEuro(d.amount)}</span>
+          <button class="btn btn-small cash-pay-btn" data-action="cashPay" data-id="${d.id}">✓ bezahlt</button>
+        </div>`).join('')}
+        ${o.list.length > 1 ? `<button class="btn btn-small btn-block cash-payall" data-action="cashPayAll" data-player="${o.pid}">Alles bezahlt (${fmtEuro(o.sum)})</button>` : ''}
+      </div>`).join('')}</div>` : '<p class="muted team-hint">Alle haben bezahlt.</p>'}
+
+    <details class="details-block" data-remember="cashLedger" ${isDetailsOpen('cashLedger', true) ? 'open' : ''}>
+      <summary>Kassenbuch (${ledger.length})</summary>
+      ${ledger.length ? `<div class="cash-ledger">${ledger.map(r => `
+        <button class="cash-ledger-row" data-nav="cashForm" data-params='{"kind":"${r.kind === 'due' ? 'due' : 'move'}","id":"${r.id}"}'>
+          <span class="cash-ledger-date">${fmtDate(r.date).slice(0, 6)}</span>
+          <span class="cash-ledger-title">${esc(r.title)}</span>
+          <span class="cash-ledger-amt ${r.sign < 0 ? 'neg' : 'pos'}">${r.sign < 0 ? '−' : '+'}${fmtEuro(r.amount)}</span>
+        </button>`).join('')}</div>` : '<p class="muted">Noch keine Buchungen.</p>'}
+      <div class="cash-totals">
+        <span>Beiträge/Strafen: <b>+${fmtEuro(c.paid)}</b></span>
+        <span>Einnahmen: <b>+${fmtEuro(c.inSum)}</b></span>
+        <span>Ausgaben: <b>−${fmtEuro(c.outSum)}</b></span>
+        ${DB.cash.start ? `<span>Anfangsbestand: <b>${fmtEuro(DB.cash.start)}</b></span>` : ''}
+      </div>
+    </details>
+
+    <details class="details-block" data-remember="cashStart" ${isDetailsOpen('cashStart', false) ? 'open' : ''}>
+      <summary>Anfangsbestand</summary>
+      <p class="muted small-note">Geld, das schon in der Kasse war, bevor du sie hier geführt hast.</p>
+      <form class="form" data-form="cashStart">
+        <input name="amount" inputmode="decimal" autocomplete="off" value="${DB.cash.start ? (DB.cash.start / 100).toFixed(2).replace('.', ',') : ''}" placeholder="0,00 €">
+        <button class="btn btn-block" type="submit">Speichern</button>
+      </form>
+    </details>
+  </main>
+  ${tabbar()}`;
+}
+
+function viewCashForm(params) {
+  const kind = params.kind;
+  if (kind === 'due') {
+    const d = params.id ? DB.cash.dues.find(x => x.id === params.id) : null;
+    const players = activePlayers().slice().sort((a, b) => a.name.localeCompare(b.name, 'de'));
+    return `
+    ${header(d ? 'Posten bearbeiten' : 'Beitrag / Strafe')}
+    <main class="content">
+      <form class="form" data-form="cashDue" data-id="${d ? d.id : ''}">
+        <label>Betrag</label>
+        <input name="amount" inputmode="decimal" autocomplete="off" required value="${d ? (d.amount / 100).toFixed(2).replace('.', ',') : ''}" placeholder="z. B. 5,00">
+        <label>Wofür</label>
+        <input name="reason" id="cashReasonInput" required value="${d ? esc(d.reason) : ''}" placeholder="z. B. Monatsbeitrag Dezember">
+        <div class="chip-list cash-reason-chips">${CASH_REASONS.map(r => `<button type="button" class="chip" data-action="cashReasonChip" data-value="${esc(r)}">${esc(r)}</button>`).join('')}</div>
+        <label>Datum</label>
+        <input name="date" type="date" value="${d ? d.date : todayISO()}">
+        ${d ? `
+          <label>Spieler</label>
+          <select name="player">${DB.players.slice().sort((a, b) => a.name.localeCompare(b.name, 'de')).map(p => `<option value="${p.id}" ${p.id === d.playerId ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select>
+          <label class="checkbox-row"><input type="checkbox" name="paid" ${d.paidAt ? 'checked' : ''}> Bezahlt${d.paidAt ? ` (am ${fmtDate(d.paidAt)})` : ''}</label>
+        ` : `
+          <label>Für wen? <button type="button" class="link-btn" data-action="cashSelectAll">Alle auswählen</button></label>
+          <div class="cash-player-pick">${players.map(p => `<label class="cash-pick"><input type="checkbox" name="players" value="${p.id}" ${params.player === p.id ? 'checked' : ''}><span>${esc(p.name)}</span></label>`).join('')}</div>
+          <p class="muted small-note">Für jeden ausgewählten Spieler wird ein eigener offener Posten angelegt.</p>
+        `}
+        <button class="btn btn-primary btn-block" type="submit">${d ? 'Speichern' : 'Anlegen'}</button>
+      </form>
+      ${d ? `<button class="btn btn-danger btn-block" data-action="cashDelete" data-kind="due" data-id="${d.id}">Posten löschen</button>` : ''}
+    </main>
+    ${tabbar()}`;
+  }
+  // Einnahme / Ausgabe
+  const m = params.id ? DB.cash.moves.find(x => x.id === params.id) : null;
+  const type = m ? m.type : kind;
+  return `
+  ${header(m ? (type === 'in' ? 'Einnahme bearbeiten' : 'Ausgabe bearbeiten') : (type === 'in' ? 'Einnahme' : 'Ausgabe'))}
+  <main class="content">
+    <form class="form" data-form="cashMove" data-id="${m ? m.id : ''}" data-type="${type}">
+      <label>Betrag</label>
+      <input name="amount" inputmode="decimal" autocomplete="off" required value="${m ? (m.amount / 100).toFixed(2).replace('.', ',') : ''}" placeholder="z. B. 24,90">
+      <label>${type === 'in' ? 'Woher' : 'Wofür ausgegeben'}</label>
+      <input name="purpose" required value="${m ? esc(m.purpose) : ''}" placeholder="${type === 'in' ? 'z. B. Spende Sponsor' : 'z. B. Getränke nach dem Spiel'}">
+      <label>Datum</label>
+      <input name="date" type="date" value="${m ? m.date : todayISO()}">
+      <button class="btn btn-primary btn-block" type="submit">${m ? 'Speichern' : 'Buchen'}</button>
+    </form>
+    ${m ? `<button class="btn btn-danger btn-block" data-action="cashDelete" data-kind="move" data-id="${m.id}">Buchung löschen</button>` : ''}
   </main>
   ${tabbar()}`;
 }
@@ -3548,6 +3771,45 @@ document.addEventListener('submit', (e) => {
     saveDB();
     toast('Gespeichert ✓');
     nav('playerProfile', { id: data.playerId });
+  } else if (type === 'cashDue' || type === 'cashMove' || type === 'cashStart') {
+    const amount = parseEuro(fd.get('amount'));
+    if (type === 'cashStart') {
+      DB.cash.start = isNaN(amount) ? 0 : amount;
+      saveDB(); render(); toast('Anfangsbestand gespeichert ✓');
+      return;
+    }
+    if (isNaN(amount) || amount <= 0) { toast('Bitte einen gültigen Betrag eingeben'); return; }
+    const date = fd.get('date') || todayISO();
+    if (type === 'cashDue') {
+      const reason = String(fd.get('reason') || '').trim() || 'Beitrag';
+      const id = form.dataset.id;
+      if (id) {
+        const d = DB.cash.dues.find(x => x.id === id);
+        d.amount = amount; d.reason = reason; d.date = date; d.playerId = fd.get('player') || d.playerId;
+        const paid = !!fd.get('paid');
+        if (paid && !d.paidAt) { d.paidAt = todayISO(); d.paidTs = Date.now(); }
+        if (!paid) d.paidAt = null;
+        saveDB(); goBack(); toast('Gespeichert ✓');
+      } else {
+        const pids = fd.getAll('players');
+        if (!pids.length) { toast('Bitte mindestens einen Spieler auswählen'); return; }
+        pids.forEach(pid => DB.cash.dues.push({ id: uid('due'), playerId: pid, amount, reason, date, paidAt: null }));
+        saveDB(); goBack();
+        toast(pids.length === 1 ? `${fmtEuro(amount)} angelegt ✓` : `${pids.length} × ${fmtEuro(amount)} angelegt ✓`);
+      }
+    } else {
+      const purpose = String(fd.get('purpose') || '').trim() || (form.dataset.type === 'in' ? 'Einnahme' : 'Ausgabe');
+      const id = form.dataset.id;
+      if (id) {
+        const m = DB.cash.moves.find(x => x.id === id);
+        m.amount = amount; m.purpose = purpose; m.date = date;
+      } else {
+        DB.cash.moves.push({ id: uid('mv'), type: form.dataset.type, amount, purpose, date, ts: Date.now() });
+      }
+      saveDB(); goBack();
+      toast(form.dataset.type === 'in' ? `Einnahme ${fmtEuro(amount)} gebucht ✓` : `Ausgabe ${fmtEuro(amount)} gebucht ✓`);
+    }
+    return;
   } else if (type === 'matchMeta') {
     const m = DB.matches.find(x => x.id === form.dataset.id);
     const newFormation = fd.get('formation') || m.formation;
@@ -3766,6 +4028,45 @@ function handleAction(btn, e) {
     const t = DB.trainings.find(x => x.id === id);
     Object.keys(t.attendance).forEach(pid => t.attendance[pid] = btn.dataset.status);
     saveDB(); render();
+  }
+  else if (action === 'cashPay' || action === 'cashPayAll') {
+    const list = action === 'cashPay'
+      ? DB.cash.dues.filter(d => d.id === btn.dataset.id)
+      : DB.cash.dues.filter(d => d.playerId === btn.dataset.player && !d.paidAt);
+    if (!list.length) return;
+    list.forEach(d => { d.paidAt = todayISO(); d.paidTs = Date.now(); });
+    state.flashKeys = ['cashp:' + list[0].playerId];
+    saveDB(); render();
+    const p = playerById(list[0].playerId);
+    showUndoToast(`${p ? p.name : 'Spieler'}: ${fmtEuro(list.reduce((a, d) => a + d.amount, 0))} bezahlt ✓`, () => {
+      list.forEach(d => { d.paidAt = null; }); saveDB(); render();
+    });
+  }
+  else if (action === 'cashReasonChip') {
+    const inp = document.getElementById('cashReasonInput');
+    if (inp) { inp.value = btn.dataset.value; inp.focus(); }
+  }
+  else if (action === 'cashSelectAll') {
+    const boxes = [...document.querySelectorAll('.cash-player-pick input[type=checkbox]')];
+    const all = boxes.every(b => b.checked);
+    boxes.forEach(b => { b.checked = !all; });
+    btn.textContent = all ? 'Alle auswählen' : 'Keinen auswählen';
+  }
+  else if (action === 'cashDelete') {
+    const key = btn.dataset.kind === 'due' ? 'dues' : 'moves';
+    const idx = DB.cash[key].findIndex(x => x.id === btn.dataset.id);
+    if (idx === -1) return;
+    const [removed] = DB.cash[key].splice(idx, 1);
+    saveDB();
+    goBack();
+    showUndoToast(btn.dataset.kind === 'due' ? 'Posten gelöscht' : 'Buchung gelöscht', () => {
+      DB.cash[key].splice(idx, 0, removed); saveDB(); render();
+    });
+  }
+  else if (action === 'cashCopyOpen') {
+    const open = openDuesByPlayer();
+    const lines = open.map(o => `• ${o.p ? o.p.name : 'Spieler'}: ${fmtEuro(o.sum)} (${o.list.map(d => d.reason).join(', ')})`);
+    copyToClipboard(`💰 Mannschaftskasse – noch offen\n\n${lines.join('\n')}\n\nBitte beim nächsten Training bezahlen. Danke!`);
   }
   else if (action === 'openCompare') {
     if (btn.dataset.player) state.compareIds = [btn.dataset.player];

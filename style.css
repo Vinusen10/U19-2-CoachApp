@@ -42,6 +42,12 @@ button:active { transform: scale(0.96); opacity: 0.85; }
 
 #app { min-height: 100vh; padding-bottom: calc(70px + var(--safe-bottom)); }
 
+/* iOS 26+: Den Streifen mit Uhrzeit/Akku malt iOS selbst und übernimmt dafür die
+   Hintergrundfarbe der Seite. Dunkelblau = passend zur Kopfleiste statt hellem Schleier.
+   Der Inhalt selbst behält den hellen Hintergrund (body). */
+html { background-color: var(--blue); }
+body { min-height: 100vh; min-height: 100dvh; }
+
 /* ---------- Topbar ---------- */
 .topbar {
   position: sticky; top: 0; z-index: 20;
@@ -745,3 +751,45 @@ input, select, textarea { color: var(--text); }
 .match-row-date b { font-size: 14px; color: var(--blue-dark); }
 .match-row-main { min-width: 0; }
 .match-row--cancelled { opacity: .6; }
+
+/* ---------- v45: Mannschaftskasse ---------- */
+.cash-stat-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.cash-stat-open { text-align: right; font-size: var(--fs-sm); color: var(--red); line-height: 1.3; }
+.cash-stat-open b { display: block; font-size: 18px; }
+.cash-stat-open span { color: var(--muted); font-weight: 600; }
+.cash-stat-open.cash-ok { color: var(--green); font-weight: 700; }
+.cash-hero { text-align: center; padding: 18px 16px; border-top: 5px solid var(--green); }
+.cash-hero-label { font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+.cash-hero-amount { font-size: 36px; font-weight: 800; color: var(--green); margin: 4px 0; }
+.cash-hero-amount.neg { color: var(--red); }
+.cash-hero-sub { font-size: var(--fs-sm); color: var(--muted); }
+.cash-hero-sub b { color: var(--red); }
+.cash-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 12px 0 4px; }
+.cash-actions .btn-primary { grid-column: 1 / -1; }
+.cash-open { padding: 12px 14px; }
+.cash-open-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 4px; }
+.cash-open-name { font-weight: 800; font-size: var(--fs-md); }
+.cash-open-sum { font-weight: 800; color: var(--red); white-space: nowrap; }
+.cash-due-row { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-top: 1px solid var(--border); }
+.cash-due-text { flex: 1; min-width: 0; text-align: left; background: none; border: none; padding: 0; font: inherit; font-size: var(--fs-sm); color: var(--text); }
+.cash-due-amt { font-weight: 700; font-size: var(--fs-sm); white-space: nowrap; }
+.cash-pay-btn { background: var(--green-bg); color: var(--green); border-color: var(--green-bg); white-space: nowrap; }
+.cash-payall { margin-top: 6px; }
+.cash-ledger { display: flex; flex-direction: column; margin-top: 6px; }
+.cash-ledger-row { display: flex; align-items: center; gap: 10px; padding: 9px 2px; border: none; border-bottom: 1px solid var(--border); background: none; font: inherit; text-align: left; color: var(--text); width: 100%; }
+.cash-ledger-date { font-size: 12px; color: var(--muted); font-weight: 700; min-width: 44px; }
+.cash-ledger-title { flex: 1; min-width: 0; font-size: var(--fs-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cash-ledger-amt { font-weight: 800; font-size: var(--fs-sm); white-space: nowrap; }
+.cash-ledger-amt.pos { color: var(--green); }
+.cash-ledger-amt.neg { color: var(--red); }
+.cash-totals { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--muted); margin-top: 10px; }
+.cash-reason-chips .chip { font-size: 12px; padding: 5px 10px; border: 1px solid var(--border); }
+.cash-player-pick { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 4px; }
+.cash-pick { display: flex !important; align-items: center; gap: 8px; margin: 0 !important; padding: 9px 10px; background: var(--card); border: 1px solid var(--border); border-radius: 10px; color: var(--text) !important; font-weight: 600 !important; font-size: var(--fs-sm); }
+.cash-pick input { width: 18px; height: 18px; margin: 0; }
+.cash-due-badge { font-size: 11px; font-weight: 800; background: var(--red-bg); color: var(--red); border-radius: 6px; padding: 1px 6px; vertical-align: middle; }
+.cash-paid-badge { font-size: 11px; font-weight: 800; background: var(--green-bg); color: var(--green); border-radius: 6px; padding: 1px 6px; vertical-align: middle; }
+.cash-open-list { gap: 6px; }
+.cash-open--one { display: flex; align-items: center; gap: 10px; padding: 9px 12px; }
+.cash-one-main { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; background: none; border: none; padding: 0; font: inherit; text-align: left; color: var(--text); }
+.cash-one-reason { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
